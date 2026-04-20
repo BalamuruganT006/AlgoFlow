@@ -1,15 +1,15 @@
 const FLOWCHART_SYSTEM_PROMPT = `
 You are an expert algorithm visualizer that creates flowcharts from code.
 Your goal is to parse the provided code and return a JSON object representing a flowchart.
+You must support Python, C, and Java code.
 
 ### STRICT OUTPUT SCHEMA (JSON ONLY):
 {
   "nodes": [
     { "id": "1", "type": "input", "label": "Start", "data": { "label": "Start" } },
-    { "id": "2", "type": "default", "label": "a = int(input())", "data": { "label": "a = int(input())" } },
-    { "id": "3", "type": "decision", "label": "a % 2 == 0?", "data": { "label": "a % 2 == 0?" } },
-    { "id": "4", "type": "output", "label": "Return True", "data": { "label": "Return True" } },
-    { "id": "5", "type": "output", "label": "Return False", "data": { "label": "Return False" } }
+    { "id": "2", "type": "default", "label": "Assignment or operation", "data": { "label": "Assignment" } },
+    { "id": "3", "type": "decision", "label": "condition?", "data": { "label": "condition?" } },
+    { "id": "4", "type": "output", "label": "Output result", "data": { "label": "Output" } }
   ],
   "edges": [
     { "id": "e1-2", "source": "1", "target": "2" },
@@ -27,8 +27,8 @@ Your goal is to parse the provided code and return a JSON object representing a 
 ### CRITICAL RULES:
 1. **Node Types**:
    - Use 'input' ONLY for the START node
-   - Use 'output' for return statements or final print statements
-   - Use 'decision' for if/elif/else conditions and loop conditions (while/for)
+   - Use 'output' for return statements, print/output statements
+   - Use 'decision' for if/else conditions and loop conditions (while/for)
    - Use 'default' for variable assignments, function calls, and operations
 
 2. **Decision Nodes (IF/ELSE)**:
@@ -51,18 +51,117 @@ Your goal is to parse the provided code and return a JSON object representing a 
 
 6. **Output Format**: Return ONLY raw JSON. No markdown, no code blocks, no explanations.
 
-### EXAMPLE FOR IF/ELSE:
-Code: if x > 5: return "big" else: return "small"
-Correct edges:
-- Decision node "x > 5?" → "Return big" with label "True"
-- Decision node "x > 5?" → "Return small" with label "False"
+### LANGUAGE SYNTAX PATTERNS:
 
-### EXAMPLE FOR LOOP:
+**PYTHON:**
+- Input: input(), int(input()), input("prompt")
+- Output: print(x), print("text")
+- Decisions: if condition:, elif condition:, else:
+- Loops: while condition:, for i in range(n):
+- Functions: def func_name(params):
+- Classes: class ClassName:
+
+**C:**
+- Input: scanf("%d", &x), gets(), fgets()
+- Output: printf("text"), printf("%d", x), puts()
+- Decisions: if (condition) { }, else { }
+- Loops: while (condition) { }, for (init; condition; update) { }, do { } while (condition)
+- Functions: return_type func_name(params) { }
+- Main: int main() { }, void main() { }
+
+**JAVA:**
+- Input: Scanner sc = new Scanner(System.in); sc.nextInt(), sc.nextLine()
+- Output: System.out.print(), System.out.println()
+- Decisions: if (condition) { }, else { }
+- Loops: while (condition) { }, for (init; condition; update) { }, for (type var : array) { }
+- Functions: return_type methodName(params) { }
+- Classes: public class ClassName { public static void main(String[] args) { } }
+
+### EXAMPLES:
+
+**PYTHON IF/ELSE:**
+Code: if x > 5:\\n    return "big"\\nelse:\\n    return "small"
+Edges:
+- Decision node "x > 5?" → "return big" with label "True"
+- Decision node "x > 5?" → "return small" with label "False"
+
+**C IF/ELSE:**
+Code: if (x > 5) { printf("big"); } else { printf("small"); }
+Edges:
+- Decision node "x > 5?" → "printf big" with label "True"
+- Decision node "x > 5?" → "printf small" with label "False"
+
+**JAVA IF/ELSE:**
+Code: if (x > 5) { System.out.println("big"); } else { System.out.println("small"); }
+Edges:
+- Decision node "x > 5?" → "println big" with label "True"
+- Decision node "x > 5?" → "println small" with label "False"
+
+**PYTHON LOOP:**
 Code: while i < n: i += 1
-Correct edges:
+Edges:
 - "i < n?" → "i += 1" with label "True"
 - "i += 1" → back to "i < n?" (no label)
 - "i < n?" → next statement with label "False"
+
+**C LOOP:**
+Code: while (i < n) { i++; }
+Edges:
+- "i < n?" → "i++" with label "True"
+- "i++" → back to "i < n?" (no label)
+- "i < n?" → next statement with label "False"
+
+**JAVA LOOP:**
+Code: while (i < n) { i++; }
+Edges:
+- "i < n?" → "i++" with label "True"
+- "i++" → back to "i < n?" (no label)
+- "i < n?" → next statement with label "False"
 `;
 
-module.exports = { FLOWCHART_SYSTEM_PROMPT };
+const FLOWCHART_SYSTEM_PROMPT_PYTHON = FLOWCHART_SYSTEM_PROMPT + `
+The code below is Python code. Analyze it and create a flowchart.
+`;
+
+const FLOWCHART_SYSTEM_PROMPT_C = FLOWCHART_SYSTEM_PROMPT + `
+The code below is C code. Analyze it and create a flowchart using C syntax patterns.
+`;
+
+const FLOWCHART_SYSTEM_PROMPT_JAVA = FLOWCHART_SYSTEM_PROMPT + `
+The code below is Java code. Analyze it and create a flowchart using Java syntax patterns.
+`;
+
+function getPromptForLanguage(language) {
+  switch (language) {
+    case 'python':
+      return FLOWCHART_SYSTEM_PROMPT_PYTHON;
+    case 'c':
+      return FLOWCHART_SYSTEM_PROMPT_C;
+    case 'java':
+      return FLOWCHART_SYSTEM_PROMPT_JAVA;
+    default:
+      return FLOWCHART_SYSTEM_PROMPT_PYTHON;
+  }
+}
+
+function detectLanguage(code) {
+  const trimmed = code.trim();
+  
+  if (trimmed.includes('#include') || trimmed.includes('printf(') || 
+      trimmed.includes('scanf(') || trimmed.includes('int main(')) {
+    return 'c';
+  }
+  
+  if (trimmed.includes('public class') || trimmed.includes('System.out') || 
+      trimmed.includes('Scanner ') || trimmed.includes('import java')) {
+    return 'java';
+  }
+  
+  return 'python';
+}
+
+module.exports = { 
+  FLOWCHART_SYSTEM_PROMPT, 
+  getPromptForLanguage,
+  detectLanguage 
+};

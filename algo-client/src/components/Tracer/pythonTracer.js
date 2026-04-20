@@ -24,14 +24,33 @@ _trace_steps  = []
 _tracing_on   = False
 _MAX_STEPS    = 800
 _USER_FILE    = '<user_code>'
+_input_idx    = 0
+_input_queue  = []
 
+# options
+_opt_primitives_as_obj = False
+_opt_show_exited = False
+
+# Track exited frames
+_exited_frames = []
 
 # ── input() stub ──────────────────────────────────────────────────────────────
-# Real interactive input is not supported during tracing.
-# The stub returns an empty string so execution can continue.
+# Uses pre-collected inputs during tracing.
+class InputRequiredError(Exception):
+    pass
 
 def _mock_input(prompt=''):
-    return ''
+    global _input_idx
+    if _input_queue and _input_idx < len(_input_queue):
+        result = _input_queue[_input_idx]
+        _input_idx += 1
+        return result
+    raise InputRequiredError(prompt)
+
+def _set_input_queue(inputs):
+    global _input_queue, _input_idx
+    _input_queue = list(inputs) if inputs else []
+    _input_idx = 0
 
 
 # ── value serialiser ──────────────────────────────────────────────────────────
@@ -46,32 +65,44 @@ def _safe_repr(v, n=80):
 
 def _ser(v, heap, seen=None, depth=0):
     """Return a JSON-safe dict describing *v*; complex objects go into *heap*."""
+    global _opt_primitives_as_obj
+    
     if seen is None:
         seen = frozenset()
     if depth > 10:
         return {'type': 'other', 'repr': '...'}
 
     if v is None:
-        return {'type': 'primitive', 'repr': 'None'}
-    if isinstance(v, bool):
-        return {'type': 'primitive', 'repr': 'True' if v else 'False'}
-    if isinstance(v, int):
-        return {'type': 'primitive', 'repr': str(v)}
-    if isinstance(v, float):
-        return {'type': 'primitive', 'repr': _safe_repr(v, 25)}
-    if isinstance(v, str):
-        r = repr(v)
-        if len(r) > 55:
-            r = r[:52] + '...'
-        return {'type': 'primitive', 'repr': r}
+        if not _opt_primitives_as_obj:
+            return {'type': 'primitive', 'repr': 'None'}
+    elif isinstance(v, (bool, int, float, str)):
+        if not _opt_primitives_as_obj:
+            if isinstance(v, bool):
+                return {'type': 'primitive', 'repr': 'True' if v else 'False'}
+            if isinstance(v, int):
+                return {'type': 'primitive', 'repr': str(v)}
+            if isinstance(v, float):
+                return {'type': 'primitive', 'repr': _safe_repr(v, 25)}
+            if isinstance(v, str):
+                r = repr(v)
+                if len(r) > 55:
+                    r = r[:52] + '...'
+                return {'type': 'primitive', 'repr': r}
 
     oid = id(v)
     hid = 'obj_' + str(oid)
 
+    if hid in heap:
+        return {'type': 'ref', 'id': hid}
+
+    if isinstance(v, (bool, int, float, str, type(None))):
+        # Primitive as object
+        stype = type(v).__name__
+        if v is None: stype = 'NoneType'
+        heap[hid] = {'type': stype, 'id': hid, 'repr': _safe_repr(v, 60)}
+        return {'type': 'ref', 'id': hid}
+
     if isinstance(v, (tuple, list, dict, set, frozenset)):
-        # Already in heap → return a ref (handles shared objects & circular refs)
-        if hid in heap:
-            return {'type': 'ref', 'id': hid}
         # Seen in the current recursion path → circular reference
         if oid in seen:
             heap[hid] = {'type': 'circular', 'id': hid, 'repr': _safe_repr(v, 30)}
@@ -114,7 +145,9 @@ def _cap_vars(frame, heap):
     _SKIP = frozenset({
         '_sys', '_trace_steps', '_tracing_on', '_MAX_STEPS', '_USER_FILE',
         '_mock_input', '_safe_repr', '_ser', '_cap_vars', '_frame_name',
-        '_trace_fn', 'run_tracer',
+        '_trace_fn', 'run_tracer', '_input_idx', '_input_queue',
+        '_opt_primitives_as_obj', '_opt_show_exited', '_exited_frames',
+        '_set_input_queue',
     })
     for k, v in frame.f_locals.items():
         if (k.startswith('__') and k.endswith('__')) or k in _SKIP:
@@ -134,14 +167,21 @@ def _frame_name(f):
 # ── trace function ────────────────────────────────────────────────────────────
 
 def _trace_fn(frame, event, arg):
-    global _tracing_on
+    global _tracing_on, _exited_frames, _opt_show_exited
     if not _tracing_on:
         return None
     if len(_trace_steps) >= _MAX_STEPS:
         return None
-    if frame.f_code.co_filename != _USER_FILE:
-        # Keep the trace hook active for this frame (child calls may be user code)
+        
+    # Improved check: skip frames from the standard library or site-packages.
+    # Usually these paths contain 'lib/python' or similar.
+    filename = frame.f_code.co_filename
+    is_internal = 'lib/python' in filename or 'site-packages' in filename or filename.startswith('<internal')
+    
+    if is_internal:
+        # Keep the trace hook active for this frame so we catch returns to user code
         return _trace_fn
+        
     if event not in ('line', 'call', 'return'):
         return _trace_fn
 
@@ -151,7 +191,9 @@ def _trace_fn(frame, event, arg):
     chain = []
     f = frame
     while f is not None:
-        if f.f_code.co_filename == _USER_FILE:
+        fname = f.f_code.co_filename
+        is_f_internal = 'lib/python' in fname or 'site-packages' in fname or fname.startswith('<internal')
+        if not is_f_internal:
             chain.append({
                 'id':        str(id(f)),
                 'name':      _frame_name(f),
@@ -160,6 +202,22 @@ def _trace_fn(frame, event, arg):
             })
         f = f.f_back
     chain.reverse()
+    
+    # Handle exited frames
+    if event == 'return' and _opt_show_exited:
+        # Capture the frame one last time before it's gone
+        _exited_frames.append({
+            'id':        str(id(frame)),
+            'name':      _frame_name(frame),
+            'lineNo':    frame.f_lineno,
+            'variables': _cap_vars(frame, heap),
+            'isExited':  True
+        })
+        # Keep only last few exited frames to avoid clutter
+        if len(_exited_frames) > 5:
+            _exited_frames.pop(0)
+
+    all_frames = chain + ([f for f in _exited_frames if f['id'] not in [cf['id'] for cf in chain]] if _opt_show_exited else [])
 
     ret_val = None
     if event == 'return':
@@ -173,7 +231,7 @@ def _trace_fn(frame, event, arg):
         'event':     event,
         'lineNo':    frame.f_lineno,
         'funcName':  _frame_name(frame),
-        'frames':    chain,
+        'frames':    all_frames,
         'heap':      heap,
         'returnVal': ret_val,
     })
@@ -182,15 +240,23 @@ def _trace_fn(frame, event, arg):
 
 # ── public entry point ────────────────────────────────────────────────────────
 
-def run_tracer(user_code):
+def run_tracer(user_code, options=None):
     """
     Trace *user_code* and return the list of captured steps.
     Safe to call multiple times; resets all global state on each invocation.
     input() calls in user code return '' via the _mock_input stub.
     """
-    global _trace_steps, _tracing_on
+    global _trace_steps, _tracing_on, _opt_primitives_as_obj, _opt_show_exited, _exited_frames
     _trace_steps = []
     _tracing_on  = True
+    _exited_frames = []
+    
+    if options:
+        _opt_primitives_as_obj = options.get('showPrimitivesAsObjects', False)
+        _opt_show_exited = options.get('showExitedFrames', False)
+    else:
+        _opt_primitives_as_obj = False
+        _opt_show_exited = False
 
     # Build a minimal-but-complete globals dict for exec:
     #   __builtins__  – gives access to all Python built-ins
@@ -206,6 +272,17 @@ def run_tracer(user_code):
         exec(compiled, _exec_globals)
     except SystemExit:
         pass
+    except InputRequiredError as ire:
+        # Emit a special step indicating input is needed
+        _trace_steps.append({
+            'stepNum':   len(_trace_steps),
+            'event':     'input_requested',
+            'lineNo':    _trace_steps[-1]['lineNo'] if _trace_steps else 1,
+            'funcName':   ire.args[0] if ire.args else '',
+            'frames':    _trace_steps[-1]['frames'] if _trace_steps else [],
+            'heap':      _trace_steps[-1]['heap'] if _trace_steps else {},
+            'returnVal': None,
+        })
     except Exception as exc:
         import traceback as _tb
         _trace_steps.append({
@@ -234,22 +311,25 @@ def run_tracer(user_code):
  *
  * @param {object} pyodide  – the loaded Pyodide instance
  * @param {string} userCode – Python source to trace
+ * @param {Array}  inputs   – mock input queue
+ * @param {object} options  – visualization options
  */
-export async function runPythonTracer(pyodide, userCode) {
+export async function runPythonTracer(pyodide, userCode, inputs = [], options = {}) {
   // ── one-time install ────────────────────────────────────────────────────────
-  // We attach a flag directly on the pyodide instance so that repeated calls
-  // to "Step Trace" don't re-parse and re-compile the ~200-line setup module.
-  // run_tracer() itself already resets _trace_steps on every invocation.
   if (!pyodide._algoflowTracerReady) {
     pyodide.runPython(TRACER_SETUP_PYTHON);
     pyodide._algoflowTracerReady = true;
   }
 
   // ── execute tracer and collect JSON ────────────────────────────────────────
+  if (inputs && inputs.length > 0) {
+    pyodide.runPython(`_set_input_queue(${JSON.stringify(inputs)})`);
+  } else {
+    pyodide.runPython('_set_input_queue([])');
+  }
+  
   const jsonResult = pyodide.runPython(
-    // Use an alias (_json_mod) so we don't shadow a user-level `json` import
-    // that might still be alive in Pyodide's global namespace.
-    `import json as _json_mod; _json_mod.dumps(run_tracer(${JSON.stringify(userCode)}))`,
+    `import json as _json_mod; _json_mod.dumps(run_tracer(${JSON.stringify(userCode)}, ${JSON.stringify(options)}))`,
   );
 
   const rawSteps = JSON.parse(jsonResult);

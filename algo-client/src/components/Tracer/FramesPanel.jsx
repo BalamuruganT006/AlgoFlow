@@ -80,18 +80,23 @@ function FrameCard({ frame, isTopmost, varMeta, currentStep }) {
   const fc = currentStep?.frameChanges?.[frame.id] ?? {};
   const isNew = !!fc.__isNew;
   const isGone = !!fc.__isGone;
+  const isExited = !!frame.isExited;
 
-  const borderColor = isNew
-    ? "rgba(34,197,94,0.6)"
-    : isTopmost
-      ? "rgba(168,85,247,0.55)"
-      : "rgba(168,85,247,0.2)";
+  const borderColor = isExited
+    ? "rgba(148, 163, 184, 0.2)"
+    : isNew
+      ? "rgba(34,197,94,0.6)"
+      : isTopmost
+        ? "rgba(168,85,247,0.55)"
+        : "rgba(168,85,247,0.2)";
 
-  const bgColor = isNew
-    ? "rgba(34,197,94,0.06)"
-    : isTopmost
-      ? "rgba(30,22,41,0.85)"
-      : "rgba(20,12,30,0.5)";
+  const bgColor = isExited
+    ? "rgba(30, 41, 59, 0.3)"
+    : isNew
+      ? "rgba(34,197,94,0.06)"
+      : isTopmost
+        ? "rgba(30,22,41,0.85)"
+        : "rgba(20,12,30,0.5)";
 
   const variables = frame.variables ?? {};
 
@@ -101,22 +106,37 @@ function FrameCard({ frame, isTopmost, varMeta, currentStep }) {
         ...styles.card,
         border: `1px solid ${borderColor}`,
         backgroundColor: bgColor,
-        opacity: isGone ? 0.45 : 1,
+        opacity: isGone || isExited ? 0.45 : 1,
         transition: "all 0.15s ease",
       }}
     >
       {/* Frame title row */}
-      <div style={styles.cardHeader}>
+      <div
+        style={{
+          ...styles.cardHeader,
+          borderBottomColor: isExited
+            ? "rgba(148, 163, 184, 0.1)"
+            : "rgba(255,255,255,0.08)",
+        }}
+      >
         <span
           style={{
             ...styles.frameName,
-            color: isNew ? "#4ade80" : isTopmost ? "#e9d5ff" : "#94a3b8",
+            color: isExited
+              ? "#64748b"
+              : isNew
+                ? "#4ade80"
+                : isTopmost
+                  ? "#e9d5ff"
+                  : "#94a3b8",
           }}
         >
-          {frame.name}
+          {frame.name} {isExited && "(exited)"}
         </span>
         {isNew && <span style={styles.newBadge}>new</span>}
-        {isTopmost && !isNew && <span style={styles.activeBadge}>active</span>}
+        {isTopmost && !isNew && !isExited && (
+          <span style={styles.activeBadge}>active</span>
+        )}
         <span style={styles.frameLineNo}>ln {frame.lineNo}</span>
       </div>
 
