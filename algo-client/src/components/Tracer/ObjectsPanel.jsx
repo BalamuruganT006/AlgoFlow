@@ -31,9 +31,35 @@ import { extractRefs } from "./pythonTracer.js";
  *     whenever the user scrolls the panel.
  *  4. setBoxRef / setSlotRef clean up stale refs on element unmount.
  */
-export default function ObjectsPanel({ currentStep }) {
+export default function ObjectsPanel({ currentStep, options = {} }) {
   const heap = currentStep?.heap ?? {};
   const heapChanges = currentStep?.heapChanges ?? {};
+
+  // ── incoming refs & nesting logic ──────────────────────────────────────────
+  const incomingRefs = {};
+  const frameRefIds = new Set();
+
+  Object.values(heap).forEach((obj) => {
+    extractRefs(obj).forEach((ref) => {
+      incomingRefs[ref.targetId] = (incomingRefs[ref.targetId] || 0) + 1;
+    });
+  });
+  (currentStep?.frames ?? []).forEach((frame) => {
+    Object.values(frame.variables || {}).forEach((v) => {
+      if (v?.type === "ref") {
+        incomingRefs[v.id] = (incomingRefs[v.id] || 0) + 1;
+        frameRefIds.add(v.id);
+      }
+    });
+  });
+
+  const isNested = (objId) => {
+    if (!options.nestObjects) return false;
+    // Nest if exactly one incoming ref AND that ref is from another heap object
+    // (not a frame) AND it's not a circular reference.
+    // For simplicity: nest if refCount === 1 and not referenced by a frame.
+    return (incomingRefs[objId] || 0) === 1 && !frameRefIds.has(objId);
+  };
 
   // ── refs ───────────────────────────────────────────────────────────────────
   const canvasRef = useRef(null); // scrollable canvas element
@@ -67,20 +93,23 @@ export default function ObjectsPanel({ currentStep }) {
   }, []);
 
   // ── arrow computation ──────────────────────────────────────────────────────
-  // Runs after every step change OR scroll event, but NOT after setArrows
-  // itself (deps are stable between those re-renders → no infinite loop).
   useLayoutEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas || options.textLabelsForPointers) {
+      setArrows([]);
+      return;
+    }
 
-    // Use the canvas element as the coordinate origin (matches the SVG's
-    // absolute-positioned top-left corner inside that same div).
     const cr = canvas.getBoundingClientRect();
     const next = [];
 
     for (const [objId, obj] of Object.entries(heap)) {
+      if (isNested(objId)) continue; // Don't draw arrows to nested objects
+
       const refs = extractRefs(obj);
       for (const { cellKey, targetId } of refs) {
+        if (isNested(targetId)) continue; // Target is inlined
+
         const fromEl = slotRefs.current[`${objId}:${cellKey}`];
         const toEl = boxRefs.current[targetId];
         if (!fromEl || !toEl) continue;
@@ -88,7 +117,6 @@ export default function ObjectsPanel({ currentStep }) {
         const fr = fromEl.getBoundingClientRect();
         const tr = toEl.getBoundingClientRect();
 
-        // Coordinates relative to the canvas top-left = SVG (0,0).
         const x1 = fr.right - cr.left;
         const y1 = fr.top + fr.height / 2 - cr.top;
         const x2 = tr.left - cr.left;
@@ -107,12 +135,10 @@ export default function ObjectsPanel({ currentStep }) {
     }
 
     setArrows(next);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentStep, scrollVersion]);
-  // NOTE: `heap` and `heapChanges` are derived from `currentStep`; listing
-  // `currentStep` alone is sufficient and avoids object-identity issues.
+  }, [currentStep, scrollVersion, options.textLabelsForPointers, options.nestObjects]);
 
   const hasObjects = Object.keys(heap).length > 0;
+  const objectsToRender = Object.values(heap).filter((obj) => !isNested(obj.id));
 
   return (
     <div style={styles.wrapper}>
@@ -128,59 +154,63 @@ export default function ObjectsPanel({ currentStep }) {
 
       {/* ── Scrollable canvas ─────────────────────────────────────────────── */}
       <div ref={canvasRef} style={styles.canvas}>
-        {/* SVG arrow overlay — absolute within canvas, overflow:visible so
-            arrows to partially-scrolled boxes remain drawable */}
-        <svg style={styles.svgOverlay} aria-hidden="true">
-          <defs>
-            <marker
-              id="arrowBlue"
-              markerWidth="8"
-              markerHeight="6"
-              refX="7"
-              refY="3"
-              orient="auto"
-            >
-              <polygon points="0 0, 8 3, 0 6" fill="#60a5fa" />
-            </marker>
-            <marker
-              id="arrowGreen"
-              markerWidth="8"
-              markerHeight="6"
-              refX="7"
-              refY="3"
-              orient="auto"
-            >
-              <polygon points="0 0, 8 3, 0 6" fill="#4ade80" />
-            </marker>
-          </defs>
+        {/* SVG arrow overlay */}
+        {!options.textLabelsForPointers && (
+          <svg style={styles.svgOverlay} aria-hidden="true">
+            <defs>
+              <marker
+                id="arrowBlue"
+                markerWidth="8"
+                markerHeight="6"
+                refX="7"
+                refY="3"
+                orient="auto"
+              >
+                <polygon points="0 0, 8 3, 0 6" fill="#60a5fa" />
+              </marker>
+              <marker
+                id="arrowGreen"
+                markerWidth="8"
+                markerHeight="6"
+                refX="7"
+                refY="3"
+                orient="auto"
+              >
+                <polygon points="0 0, 8 3, 0 6" fill="#4ade80" />
+              </marker>
+            </defs>
 
-          {arrows.map((a) => {
-            const cx1 = a.x1 + Math.min(60, Math.abs(a.x2 - a.x1) * 0.4);
-            const cx2 = a.x2 - Math.min(60, Math.abs(a.x2 - a.x1) * 0.4);
-            return (
-              <path
-                key={a.key}
-                d={`M ${a.x1} ${a.y1} C ${cx1} ${a.y1} ${cx2} ${a.y2} ${a.x2} ${a.y2}`}
-                fill="none"
-                stroke={a.isNew ? "#4ade80" : "#60a5fa"}
-                strokeWidth={a.isNew ? 2 : 1.5}
-                markerEnd={a.isNew ? "url(#arrowGreen)" : "url(#arrowBlue)"}
-                opacity={0.85}
-                style={a.isNew ? { animation: "objArrowPulse 0.7s ease" } : {}}
-              />
-            );
-          })}
-        </svg>
+            {arrows.map((a) => {
+              const cx1 = a.x1 + Math.min(60, Math.abs(a.x2 - a.x1) * 0.4);
+              const cx2 = a.x2 - Math.min(60, Math.abs(a.x2 - a.x1) * 0.4);
+              return (
+                <path
+                  key={a.key}
+                  d={`M ${a.x1} ${a.y1} C ${cx1} ${a.y1} ${cx2} ${a.y2} ${a.x2} ${a.y2}`}
+                  fill="none"
+                  stroke={a.isNew ? "#4ade80" : "#60a5fa"}
+                  strokeWidth={a.isNew ? 2 : 1.5}
+                  markerEnd={a.isNew ? "url(#arrowGreen)" : "url(#arrowBlue)"}
+                  opacity={0.85}
+                  style={a.isNew ? { animation: "objArrowPulse 0.7s ease" } : {}}
+                />
+              );
+            })}
+          </svg>
+        )}
 
         {/* Object boxes */}
         {!hasObjects ? (
           <div style={styles.empty}>No heap objects</div>
         ) : (
           <div style={styles.objGrid}>
-            {Object.values(heap).map((obj) => (
+            {objectsToRender.map((obj) => (
               <ObjectBox
                 key={obj.id}
                 obj={obj}
+                heap={heap}
+                options={options}
+                isNestedFn={isNested}
                 changeType={heapChanges[obj.id]}
                 setBoxRef={setBoxRef}
                 setSlotRef={setSlotRef}
@@ -194,7 +224,10 @@ export default function ObjectsPanel({ currentStep }) {
       <div style={styles.legend}>
         <LegendItem color="#4ade80" label="new" />
         <LegendItem color="#fbbf24" label="mutated" />
-        <LegendItem color="#60a5fa" label="pointer" />
+        <LegendItem
+          color="#60a5fa"
+          label={options.textLabelsForPointers ? "label" : "pointer"}
+        />
       </div>
     </div>
   );
@@ -202,7 +235,16 @@ export default function ObjectsPanel({ currentStep }) {
 
 // ── ObjectBox ─────────────────────────────────────────────────────────────────
 
-function ObjectBox({ obj, changeType, setBoxRef, setSlotRef }) {
+function ObjectBox({
+  obj,
+  heap,
+  options,
+  isNestedFn,
+  changeType,
+  setBoxRef,
+  setSlotRef,
+  isNested = false,
+}) {
   const [hovered, setHovered] = useState(false);
 
   const isNew = changeType === "created";
@@ -226,21 +268,23 @@ function ObjectBox({ obj, changeType, setBoxRef, setSlotRef }) {
 
   return (
     <div
-      ref={(el) => setBoxRef(obj.id, el)}
+      ref={(el) => !isNested && setBoxRef?.(obj.id, el)}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
       style={{
         ...styles.box,
         border: `1.5px solid ${borderColor}`,
         backgroundColor: bgColor,
-        boxShadow: isNew
-          ? "0 0 12px rgba(34,197,94,0.25)"
-          : isChanged
-            ? "0 0 12px rgba(251,191,36,0.2)"
-            : hovered
-              ? "0 0 10px rgba(168,85,247,0.2)"
-              : "none",
+        boxShadow:
+          isNew && !isNested
+            ? "0 0 12px rgba(34,197,94,0.25)"
+            : isChanged && !isNested
+              ? "0 0 12px rgba(251,191,36,0.2)"
+              : hovered
+                ? "0 0 10px rgba(168,85,247,0.2)"
+                : "none",
         transition: "all 0.15s ease",
+        margin: isNested ? "2px 0" : "0",
       }}
     >
       {/* Object label */}
@@ -254,6 +298,9 @@ function ObjectBox({ obj, changeType, setBoxRef, setSlotRef }) {
           {obj.type}
         </span>
         <span style={styles.objId}>#{shortId}</span>
+        {options.textLabelsForPointers && (
+          <span style={styles.textPointerLabel}>[{shortId}]</span>
+        )}
         {isNew && <span style={styles.newBadge}>new</span>}
         {isChanged && <span style={styles.changedBadge}>mut</span>}
       </div>
@@ -261,20 +308,56 @@ function ObjectBox({ obj, changeType, setBoxRef, setSlotRef }) {
       {/* Content */}
       <div style={styles.boxContent}>
         {obj.type === "tuple" && (
-          <TupleContent obj={obj} setSlotRef={setSlotRef} />
+          <TupleContent
+            obj={obj}
+            heap={heap}
+            options={options}
+            isNestedFn={isNestedFn}
+            setSlotRef={setSlotRef}
+          />
         )}
         {obj.type === "list" && (
-          <ListContent obj={obj} setSlotRef={setSlotRef} />
+          <ListContent
+            obj={obj}
+            heap={heap}
+            options={options}
+            isNestedFn={isNestedFn}
+            setSlotRef={setSlotRef}
+          />
         )}
         {obj.type === "dict" && (
-          <DictContent obj={obj} setSlotRef={setSlotRef} />
+          <DictContent
+            obj={obj}
+            heap={heap}
+            options={options}
+            isNestedFn={isNestedFn}
+            setSlotRef={setSlotRef}
+          />
         )}
-        {obj.type === "set" && <SetContent obj={obj} setSlotRef={setSlotRef} />}
+        {obj.type === "set" && (
+          <SetContent
+            obj={obj}
+            heap={heap}
+            options={options}
+            isNestedFn={isNestedFn}
+            setSlotRef={setSlotRef}
+          />
+        )}
         {obj.type === "frozenset" && (
-          <SetContent obj={obj} setSlotRef={setSlotRef} label="frozenset" />
+          <SetContent
+            obj={obj}
+            heap={heap}
+            options={options}
+            isNestedFn={isNestedFn}
+            setSlotRef={setSlotRef}
+            label="frozenset"
+          />
         )}
         {obj.type === "circular" && <CircularContent obj={obj} />}
         {obj.type === "other" && <OtherContent obj={obj} />}
+        {["int", "float", "str", "bool", "NoneType"].includes(obj.type) && (
+          <span style={{ ...styles.primitiveVal, color: primitiveColor({type:'primitive', repr: obj.repr}) }}>{obj.repr}</span>
+        )}
       </div>
     </div>
   );
@@ -282,7 +365,7 @@ function ObjectBox({ obj, changeType, setBoxRef, setSlotRef }) {
 
 // ── Sequence helpers (tuple / list) ───────────────────────────────────────────
 
-function TupleContent({ obj, setSlotRef }) {
+function TupleContent({ obj, heap, options, isNestedFn, setSlotRef }) {
   const elems = obj.elements ?? [];
   return (
     <div style={styles.seqRow}>
@@ -291,6 +374,9 @@ function TupleContent({ obj, setSlotRef }) {
         <SeqCell
           key={idx}
           el={el}
+          heap={heap}
+          options={options}
+          isNestedFn={isNestedFn}
           cellKey={`e${idx}`}
           objId={obj.id}
           setSlotRef={setSlotRef}
@@ -303,8 +389,13 @@ function TupleContent({ obj, setSlotRef }) {
   );
 }
 
-function ListContent({ obj, setSlotRef }) {
+function ListContent({ obj, heap, options, isNestedFn, setSlotRef }) {
   const elems = obj.elements ?? [];
+
+  if (options.show2DArrays && is2DArray(obj, heap)) {
+    return <Grid2D obj={obj} heap={heap} options={options} isNestedFn={isNestedFn} />;
+  }
+
   return (
     <div style={styles.seqRow}>
       <span style={styles.bracket}>[</span>
@@ -312,6 +403,9 @@ function ListContent({ obj, setSlotRef }) {
         <SeqCell
           key={idx}
           el={el}
+          heap={heap}
+          options={options}
+          isNestedFn={isNestedFn}
           cellKey={`e${idx}`}
           objId={obj.id}
           setSlotRef={setSlotRef}
@@ -324,13 +418,18 @@ function ListContent({ obj, setSlotRef }) {
   );
 }
 
-function SeqCell({ el, cellKey, objId, setSlotRef, isLast }) {
+function SeqCell({ el, heap, options, isNestedFn, cellKey, objId, setSlotRef, isLast }) {
   const isRef = el?.type === "ref";
+  const targetId = el?.id;
+  const target = isRef ? heap[targetId] : null;
+
+  const isNested = isRef && target && isNestedFn?.(targetId);
+
   return (
     <>
       <div
-        ref={(domEl) => setSlotRef(`${objId}:${cellKey}`, domEl)}
-        title={isRef ? `→ ${el.id}` : undefined}
+        ref={(domEl) => setSlotRef?.(`${objId}:${cellKey}`, domEl)}
+        title={isRef ? `→ ${targetId}` : undefined}
         style={{
           ...styles.cell,
           backgroundColor: isRef
@@ -341,44 +440,100 @@ function SeqCell({ el, cellKey, objId, setSlotRef, isLast }) {
             : "rgba(255,255,255,0.12)",
           color: isRef ? "#60a5fa" : primitiveColor(el),
           cursor: isRef ? "pointer" : "default",
+          display: isNested ? "block" : "inline-block",
+          padding: isNested ? "4px" : "2px 6px",
         }}
       >
-        {isRef ? "→" : (el?.repr ?? "None")}
+        {isNested ? (
+          <ObjectBox
+            obj={target}
+            heap={heap}
+            options={options}
+            isNestedFn={isNestedFn}
+            isNested={true}
+          />
+        ) : isRef ? (
+          options.textLabelsForPointers ? (
+            `[${targetId.replace("obj_", "").slice(-6)}]`
+          ) : (
+            "→"
+          )
+        ) : (
+          el?.repr ?? "None"
+        )}
       </div>
-      {!isLast && <span style={styles.comma}>,</span>}
+      {!isLast && !isNested && <span style={styles.comma}>,</span>}
     </>
   );
 }
 
+// ── 2D Grid rendering ─────────────────────────────────────────────────────────
+
+function Grid2D({ obj, heap, options, isNestedFn }) {
+  const rows = obj.elements.map((el) => heap[el.id]);
+
+  return (
+    <table style={styles.gridTable}>
+      <tbody>
+        {rows.map((row, ri) => (
+          <tr key={ri}>
+            {row.elements.map((el, ci) => (
+              <td key={ci} style={styles.gridCell}>
+                <SeqCell
+                  el={el}
+                  heap={heap}
+                  options={options}
+                  isNestedFn={isNestedFn}
+                  isLast={true}
+                  setSlotRef={() => {}} // No arrows for 2D grids usually
+                />
+              </td>
+            ))}
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function is2DArray(obj, heap) {
+  const elems = obj.elements ?? [];
+  if (elems.length === 0) return false;
+  let firstLen = -1;
+  for (const el of elems) {
+    if (el?.type !== "ref") return false;
+    const target = heap[el.id];
+    if (!target || (target.type !== "list" && target.type !== "tuple"))
+      return false;
+    const targetLen = (target.elements ?? []).length;
+    if (firstLen === -1) firstLen = targetLen;
+    else if (targetLen !== firstLen) return false;
+  }
+  return true;
+}
+
 // ── Dict ──────────────────────────────────────────────────────────────────────
 
-function DictContent({ obj, setSlotRef }) {
+function DictContent({ obj, heap, options, isNestedFn, setSlotRef }) {
   const pairs = obj.pairs ?? [];
   return (
     <div style={styles.dictTable}>
       {pairs.length === 0 && <span style={styles.emptySeq}>empty</span>}
       {pairs.map(([k, v], idx) => {
-        const isRef = v?.type === "ref";
         return (
           <div key={idx} style={styles.dictRow}>
             <span style={styles.dictKey}>{k}</span>
             <span style={styles.dictColon}>:</span>
-            <div
-              ref={(el) => setSlotRef(`${obj.id}:p${idx}`, el)}
-              title={isRef ? `→ ${v.id}` : undefined}
-              style={{
-                ...styles.cell,
-                backgroundColor: isRef
-                  ? "rgba(96,165,250,0.12)"
-                  : "rgba(255,255,255,0.04)",
-                borderColor: isRef
-                  ? "rgba(96,165,250,0.45)"
-                  : "rgba(255,255,255,0.12)",
-                color: isRef ? "#60a5fa" : primitiveColor(v),
-              }}
-            >
-              {isRef ? "→" : (v?.repr ?? "None")}
-            </div>
+            <SeqCell
+              el={v}
+              heap={heap}
+              options={options}
+              isNestedFn={isNestedFn}
+              cellKey={`p${idx}`}
+              objId={obj.id}
+              setSlotRef={setSlotRef}
+              isLast={true}
+            />
           </div>
         );
       })}
@@ -388,7 +543,7 @@ function DictContent({ obj, setSlotRef }) {
 
 // ── Set / FrozenSet ───────────────────────────────────────────────────────────
 
-function SetContent({ obj, setSlotRef, label }) {
+function SetContent({ obj, heap, options, isNestedFn, setSlotRef, label }) {
   const elems = obj.elements ?? [];
   return (
     <div style={styles.seqRow}>
@@ -397,6 +552,9 @@ function SetContent({ obj, setSlotRef, label }) {
         <SeqCell
           key={idx}
           el={el}
+          heap={heap}
+          options={options}
+          isNestedFn={isNestedFn}
           cellKey={`e${idx}`}
           objId={obj.id}
           setSlotRef={setSlotRef}
@@ -612,6 +770,15 @@ const styles = {
     textTransform: "uppercase",
   },
 
+  textPointerLabel: {
+    fontSize: "10px",
+    fontFamily: "monospace",
+    color: "#60a5fa",
+    backgroundColor: "rgba(96,165,250,0.1)",
+    padding: "1px 4px",
+    borderRadius: "4px",
+  },
+
   boxContent: {
     overflowX: "auto",
   },
@@ -621,6 +788,16 @@ const styles = {
     alignItems: "center",
     flexWrap: "wrap",
     gap: "2px",
+  },
+
+  gridTable: {
+    borderCollapse: "collapse",
+    border: "1px solid rgba(255,255,255,0.1)",
+  },
+
+  gridCell: {
+    border: "1px solid rgba(255,255,255,0.1)",
+    padding: "2px",
   },
 
   bracket: {
@@ -640,6 +817,12 @@ const styles = {
     whiteSpace: "nowrap",
     minWidth: "20px",
     textAlign: "center",
+  },
+
+  primitiveVal: {
+    fontFamily: "monospace",
+    fontSize: "12px",
+    padding: "2px 4px",
   },
 
   comma: {

@@ -7,12 +7,46 @@ import {
   Play,
   SquareTerminal,
   Home,
+  ChevronDown,
+  Loader2,
 } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import Editor from "@monaco-editor/react";
 import CodeFlowChartViewer from "../FlowChartViewer/CodeFlowChartViewer";
 import ExecutionVisualizerModal from "../Tracer/ExecutionVisualizerModal.jsx";
 import { runPythonTracer } from "../Tracer/pythonTracer.js";
+import { runJavaTracer } from "../Tracer/javaTracer.js";
+import { runCTracer } from "../Tracer/cTracer.js";
+import { executeC, setCOutputCallback, setCInputHandler } from "./cExecutor.js";
+import { executeJava, setJavaOutputCallback, setJavaInputResolver } from "./javaExecutor.js";
+
+const LANGUAGES = [
+  { id: "python", name: "Python", monacoLang: "python", color: "#3572A5" },
+  { id: "c", name: "C", monacoLang: "c", color: "#555555" },
+  { id: "java", name: "Java", monacoLang: "java", color: "#B07219" },
+];
+
+const DEFAULT_CODE = {
+  python: `# Python Algorithm Workspace
+goodName = "World"
+print("Hello, " + goodName)
+`,
+  c: `// C Algorithm - Click pi button to trace!
+int main() {
+    int x = 10;
+    int y = 20;
+    return 0;
+}
+`,
+  java: `// Java Algorithm - Click pi button to trace!
+public class Main {
+    public static void main(String[] args) {
+        int x = 10;
+        int y = 20;
+    }
+}
+`,
+};
 // Purple Haze Theme Configuration for Monaco
 const PURPLE_HAZE_THEME = {
   base: "vs-dark",
@@ -60,31 +94,37 @@ export default function PurpleHazeEditor({
   const navigate = useNavigate();
 
   const [isMobile, setIsMobile] = useState(false);
-  const [serverStatus, setServerStatus] = useState("checking"); // 'checking', 'ready', 'error'
+  const [serverStatus, setServerStatus] = useState("checking");
   const [serverMessage, setServerMessage] = useState("Checking server...");
+
+  const [language, setLanguage] = useState(() => {
+    const savedLang = localStorage.getItem("algoflow_language");
+    return savedLang && LANGUAGES.find(l => l.id === savedLang) ? savedLang : "python";
+  });
 
   const [code, setCode] = useState(() => {
     const savedCode = localStorage.getItem("algoflow_code");
-    return savedCode || DEFAULT_PYTHON_CODE;
+    const savedLang = localStorage.getItem("algoflow_language") || "python";
+    if (savedCode && savedLang === language) {
+      return savedCode;
+    }
+    return DEFAULT_CODE[language];
   });
 
   const [isLoaded, setIsLoaded] = useState(false);
   const [cursorPos, setCursorPos] = useState({ line: 1, col: 1 });
   const [showVisualizer, setShowVisualizer] = useState(false);
   const [flowchartData, setFlowchartData] = useState(() => {
-    // Load cached flowchart data from localStorage
     const cached = localStorage.getItem("algoflow_flowchart_data");
     return cached ? JSON.parse(cached) : null;
   });
   const [isGenerating, setIsGenerating] = useState(false);
   const [lastVisualizedCode, setLastVisualizedCode] = useState(() => {
-    // Load the code that was last used for visualization
     return localStorage.getItem("algoflow_last_visualized_code") || "";
   });
   const [outputPanelOpen, setOutputPanelOpen] = useState(false);
   const outputPanelHeight = 250;
   const [output, setOutput] = useState(() => {
-    // Load output from sessionStorage (cleared on page close/refresh)
     const savedOutput = sessionStorage.getItem("algoflow_output");
     return savedOutput ? JSON.parse(savedOutput) : [];
   });
@@ -104,15 +144,25 @@ export default function PurpleHazeEditor({
   const [tracerSteps, setTracerSteps] = useState([]);
   const [tracerVarMeta, setTracerVarMeta] = useState({});
   const [isTracing, setIsTracing] = useState(false);
+  const [tracerInput, setTracerInput] = useState("");
+  const [showTracerInputModal, setShowTracerInputModal] = useState(false);
+  const [tracerOptions, setTracerOptions] = useState({
+    showPrimitivesAsObjects: false,
+    show2DArrays: true,
+    showExitedFrames: false,
+    nestObjects: false,
+    textLabelsForPointers: false,
+    startStep: 'error',
+  });
 
   // Save code to localStorage whenever it changes
   useEffect(() => {
     localStorage.setItem("algoflow_code", code);
-    // Notify parent component of code changes
+    localStorage.setItem("algoflow_language", language);
     if (onCodeChange) {
       onCodeChange(code);
     }
-  }, [code, onCodeChange]);
+  }, [code, language, onCodeChange]);
 
   // Save output to sessionStorage whenever it changes
   useEffect(() => {
@@ -196,7 +246,7 @@ export default function PurpleHazeEditor({
     checkServerHealth();
   }, []);
 
-  // Initialize Pyodide
+  // Initialize all runtimes
   useEffect(() => {
     const loadPyodide = async () => {
       try {
@@ -226,7 +276,36 @@ export default function PurpleHazeEditor({
         ]);
       }
     };
+
+    const loadCheerpJ = async () => {
+      try {
+        if (!window.cheerpjRun) {
+          const script = document.createElement("script");
+          script.src = "https://cdn.jsdelivr.net/npm/cheerpj@3/cheerpj.js";
+          script.type = "module";
+          document.head.appendChild(script);
+          
+          await new Promise((resolve, reject) => {
+            script.onload = resolve;
+            script.onerror = reject;
+          });
+        }
+        
+        if (window.cheerpjInit) {
+          await window.cheerpjInit({ showExceptions: false });
+        }
+        
+        setOutput((prev) => [
+          ...prev,
+          { type: "success", content: "Java environment ready! Interactive mode enabled." },
+        ]);
+      } catch (error) {
+        console.log("CheerpJ loading (will retry when needed):", error.message);
+      }
+    };
+
     loadPyodide();
+    loadCheerpJ();
   }, []);
 
   const handleEditorDidMount = (editor, monaco) => {
@@ -247,17 +326,6 @@ export default function PurpleHazeEditor({
   };
 
   const handleRun = async () => {
-    if (!pyodideReady) {
-      setOutput([
-        {
-          type: "error",
-          content: "Python environment is still loading. Please wait...",
-        },
-      ]);
-      setOutputPanelOpen(true);
-      return;
-    }
-
     if (!code.trim()) {
       setOutput([{ type: "error", content: "No code to run!" }]);
       setOutputPanelOpen(true);
@@ -268,44 +336,57 @@ export default function PurpleHazeEditor({
     setOutput([]);
     setWaitingForInput(false);
 
-    // Open panel if closed
     if (!outputPanelOpen) {
       setOutputPanelOpen(true);
+    }
+
+    switch (language) {
+      case "python":
+        await runPython();
+        break;
+      case "c":
+        await runC();
+        break;
+      case "java":
+        await runJava();
+        break;
+      default:
+        setOutput([{ type: "error", content: "Unsupported language" }]);
+        setIsRunning(false);
+    }
+  };
+
+  const outputCallback = (text, type = "stdout") => {
+    setOutput((prev) => {
+      const lastItem = prev[prev.length - 1];
+      if (lastItem && lastItem.type === type) {
+        return [
+          ...prev.slice(0, -1),
+          { ...lastItem, content: lastItem.content + text },
+        ];
+      }
+      return [...prev, { type, content: text }];
+    });
+  };
+
+  const runPython = async () => {
+    if (!pyodideReady) {
+      setOutput([{ type: "error", content: "Python environment is still loading. Please wait..." }]);
+      setIsRunning(false);
+      return;
     }
 
     try {
       const pyodide = pyodideRef.current;
 
-      // Set up real-time output callbacks
-      const outputCallback = (text, type = "stdout") => {
-        setOutput((prev) => {
-          const lastItem = prev[prev.length - 1];
-          // Append to last item if it's the same type
-          if (lastItem && lastItem.type === type) {
-            return [
-              ...prev.slice(0, -1),
-              { ...lastItem, content: lastItem.content + text },
-            ];
-          }
-          return [...prev, { type, content: text }];
-        });
-      };
+      pyodide.globals.set("stdout_callback", (text) => outputCallback(text, "stdout"));
+      pyodide.globals.set("stderr_callback", (text) => outputCallback(text, "stderr"));
 
-      pyodide.globals.set("stdout_callback", (text) =>
-        outputCallback(text, "stdout"),
-      );
-      pyodide.globals.set("stderr_callback", (text) =>
-        outputCallback(text, "stderr"),
-      );
-
-      // Create input handler that returns a Promise
       const inputHandler = (prompt) => {
         return new Promise((resolve) => {
-          // Display prompt in output
           if (prompt) {
             outputCallback(prompt, "stdout");
           }
-
           setWaitingForInput(true);
           inputResolverRef.current = resolve;
           setTimeout(() => {
@@ -318,7 +399,6 @@ export default function PurpleHazeEditor({
 
       pyodide.globals.set("js_input", inputHandler);
 
-      // Setup interactive IO and AST transformer
       await pyodide.runPythonAsync(`
 import sys
 from io import StringIO
@@ -341,29 +421,22 @@ class InteractiveOutput:
 sys.stdout = InteractiveOutput(stdout_callback)
 sys.stderr = InteractiveOutput(stderr_callback)
 
-# Create a synchronous-looking input that actually awaits
 _original_input = builtins.input
 
 async def _async_input_wrapper(prompt=""):
     result = await js_input(prompt)
     return result
 
-# Make input work in async context
 builtins.input = _async_input_wrapper
 
-# AST transformer to properly await all input() calls
 class InputAwaiter(ast.NodeTransformer):
     def visit_Call(self, node):
-        # First, visit children to handle nested calls
         self.generic_visit(node)
-        # Check if this is a call to 'input'
         if isinstance(node.func, ast.Name) and node.func.id == 'input':
-            # Wrap in an Await node
             return ast.Await(value=node)
         return node
 
 def transform_input_calls(code_str):
-    """Transform all input() calls to await input() using AST"""
     try:
         tree = ast.parse(code_str)
         transformer = InputAwaiter()
@@ -371,47 +444,117 @@ def transform_input_calls(code_str):
         ast.fix_missing_locations(new_tree)
         return ast.unparse(new_tree)
     except Exception as e:
-        # If AST transformation fails, return original code
         return code_str
       `);
 
-      // Transform user code using Python AST to properly await all input() calls
       const transformedCode = await pyodide.runPythonAsync(
         `transform_input_calls(${JSON.stringify(code)})`,
       );
 
-      // Wrap user code to make all input() calls awaitable
       const wrappedCode = `
 import builtins
 
-# Wrap the entire code in an async context
 async def __main__():
 ${transformedCode
   .split("\n")
   .map((line) => "    " + line)
   .join("\n")}
 
-# Execute the main function
 await __main__()
 `;
 
-      // Run the wrapped user's code
       await pyodide.runPythonAsync(wrappedCode);
 
-      // Add success message if no output
       setOutput((prev) => {
         if (prev.length === 0) {
-          return [
-            {
-              type: "success",
-              content: "Code executed successfully (no output)",
-            },
-          ];
+          return [{ type: "success", content: "Code executed successfully (no output)" }];
         }
         return prev;
       });
     } catch (error) {
       setOutput((prev) => [...prev, { type: "error", content: error.message }]);
+    } finally {
+      setIsRunning(false);
+      setWaitingForInput(false);
+    }
+  };
+
+  const runC = async () => {
+    setOutput([{ type: "info", content: "Compiling C code..." }]);
+    
+    try {
+      setCOutputCallback((text, type) => outputCallback(text, type));
+      
+      const inputHandler = (prompt) => {
+        return new Promise((resolve) => {
+          if (prompt) {
+            outputCallback(prompt, "stdout");
+          }
+          setWaitingForInput(true);
+          inputResolverRef.current = (value) => {
+            resolve(value);
+          };
+          setTimeout(() => {
+            if (inputFieldRef.current) {
+              inputFieldRef.current.focus();
+            }
+          }, 100);
+        });
+      };
+
+      setCInputHandler(inputHandler);
+
+      await executeC(code, inputHandler);
+
+      setOutput((prev) => {
+        if (prev.length === 0 || (prev.length === 1 && prev[0].type === "info")) {
+          return [{ type: "success", content: "Code executed successfully (no output)" }];
+        }
+        return prev;
+      });
+    } catch (error) {
+      setOutput((prev) => [...prev, { type: "error", content: `C execution error: ${error.message}` }]);
+    } finally {
+      setIsRunning(false);
+      setWaitingForInput(false);
+    }
+  };
+
+  const runJava = async () => {
+    setOutput([{ type: "info", content: "Initializing Java runtime..." }]);
+
+    try {
+      setJavaOutputCallback((text, type) => outputCallback(text, type));
+
+      const inputHandler = (prompt) => {
+        return new Promise((resolve) => {
+          if (prompt) {
+            outputCallback(prompt, "stdout");
+          }
+          setWaitingForInput(true);
+          inputResolverRef.current = (value) => {
+            resolve(value);
+          };
+          setTimeout(() => {
+            if (inputFieldRef.current) {
+              inputFieldRef.current.focus();
+            }
+          }, 100);
+        });
+      };
+
+      setJavaInputResolver(inputHandler);
+
+      await executeJava(code, inputHandler);
+
+      setOutput((prev) => {
+        if (prev.length === 0 || (prev.length === 1 && prev[0].type === "info")) {
+          return [{ type: "success", content: "Code executed successfully (no output)" }];
+        }
+        return prev;
+      });
+    } catch (error) {
+      setOutput((prev) => [...prev, { type: "error", content: `Java execution error: ${error.message}` }]);
     } finally {
       setIsRunning(false);
       setWaitingForInput(false);
@@ -440,15 +583,19 @@ await __main__()
       return;
     }
 
-    // Check if code hasn't changed since last visualization
-    if (code === lastVisualizedCode && flowchartData) {
-      // Use cached data - no need to make a new API call
-      console.log("Using cached flowchart data (code unchanged)");
-      setShowVisualizer(true);
-      return;
+    const cacheKey = `algoflow_flowchart_${language}`;
+    const cacheCodeKey = `algoflow_last_visualized_code_${language}`;
+
+    if (code === localStorage.getItem(cacheCodeKey)) {
+      const cached = localStorage.getItem(cacheKey);
+      if (cached) {
+        console.log("Using cached flowchart data (code unchanged)");
+        setFlowchartData(JSON.parse(cached));
+        setShowVisualizer(true);
+        return;
+      }
     }
 
-    // Code has changed or no cached data exists - make a new API call
     console.log("Code changed - generating new flowchart...");
     setIsGenerating(true);
     setShowVisualizer(true);
@@ -461,7 +608,7 @@ await __main__()
           headers: {
             "Content-Type": "application/json",
           },
-          body: JSON.stringify({ code }),
+          body: JSON.stringify({ code, language }),
         },
       );
 
@@ -472,9 +619,8 @@ await __main__()
       const data = await response.json();
       setFlowchartData(data);
 
-      // Cache the flowchart data and the code used to generate it
-      localStorage.setItem("algoflow_flowchart_data", JSON.stringify(data));
-      localStorage.setItem("algoflow_last_visualized_code", code);
+      localStorage.setItem(cacheKey, JSON.stringify(data));
+      localStorage.setItem(cacheCodeKey, code);
       setLastVisualizedCode(code);
     } catch (error) {
       console.error("Error generating flowchart:", error);
@@ -488,28 +634,47 @@ await __main__()
   };
 
   // ── Step Tracer handler ───────────────────────────────────────────────────
-  const handleTrace = async () => {
+  const handleTrace = async (customOptions = null) => {
     if (!code.trim()) {
       alert("Please write some code first!");
       return;
     }
-    if (!pyodideReady || !pyodideRef.current) {
-      alert(
-        "Python environment is still loading. Please wait a moment and try again.",
-      );
-      return;
-    }
-    // Pause any active run so the two Pyodide calls don't collide
     if (isRunning) {
       alert("Please wait for the current run to finish before tracing.");
       return;
     }
+
+    const opts = customOptions || tracerOptions;
+    if (customOptions) setTracerOptions(customOptions);
+
+    // Check if code has input() or scanf and collect inputs
+    const needsInput = code.includes('input(') || code.includes('scanf(') || code.includes('Scanner');
+    const inputList = [];
+    if (needsInput && tracerInput.trim()) {
+      inputList.push(...tracerInput.trim().split('\n').filter(line => line.trim()));
+    }
+
     setIsTracing(true);
     try {
-      const { steps, varMeta } = await runPythonTracer(
-        pyodideRef.current,
-        code,
-      );
+      let steps, varMeta;
+
+      switch (language) {
+        case "python":
+          if (!pyodideReady || !pyodideRef.current) {
+            throw new Error("Python environment is still loading. Please wait.");
+          }
+          ({ steps, varMeta } = await runPythonTracer(pyodideRef.current, code, inputList, opts));
+          break;
+        case "java":
+          ({ steps, varMeta } = await runJavaTracer(code, inputList, opts));
+          break;
+        case "c":
+          ({ steps, varMeta } = await runCTracer(code, inputList, opts));
+          break;
+        default:
+          throw new Error("Unsupported language for tracing");
+      }
+
       setTracerSteps(steps);
       setTracerVarMeta(varMeta);
       setShowTracer(true);
@@ -519,6 +684,21 @@ await __main__()
     } finally {
       setIsTracing(false);
     }
+  };
+
+  const handleTracerInputSubmit = (value) => {
+    const normalized = String(value ?? "").trim();
+    if (!normalized) return;
+    
+    setTracerInput((prev) => {
+      const next = prev ? `${prev}\n${normalized}` : normalized;
+      // We need to trigger re-trace. Since handleTrace uses tracerInput state,
+      // we use a timeout to ensure state is updated or we pass the value.
+      setTimeout(() => {
+        handleTrace();
+      }, 50);
+      return next;
+    });
   };
 
   // Mobile Warning Screen
@@ -668,18 +848,55 @@ await __main__()
           >
             ALGOFLOW EDITOR
           </span>
-          <span
-            style={{
-              fontSize: "11px",
-              color: "#94a3b8",
-              padding: "4px 8px",
-              backgroundColor: "rgba(96,165,250,0.15)",
-              borderRadius: "4px",
-              border: "1px solid rgba(96,165,250,0.3)",
-            }}
-          >
-            Python
-          </span>
+          <div style={{ position: "relative" }}>
+            <select
+              value={language}
+              onChange={(e) => {
+                const newLang = e.target.value;
+                const langInfo = LANGUAGES.find(l => l.id === newLang);
+                if (langInfo) {
+                  setLanguage(newLang);
+                  const savedCode = localStorage.getItem("algoflow_code");
+                  const savedLang = localStorage.getItem("algoflow_language");
+                  if (savedCode && savedLang === newLang) {
+                    setCode(savedCode);
+                  } else {
+                    setCode(DEFAULT_CODE[newLang]);
+                  }
+                }
+              }}
+              style={{
+                fontSize: "11px",
+                color: "#e2e8f0",
+                padding: "4px 24px 4px 8px",
+                backgroundColor: "rgba(96,165,250,0.15)",
+                borderRadius: "4px",
+                border: "1px solid rgba(96,165,250,0.3)",
+                cursor: "pointer",
+                fontFamily: "monospace",
+                fontWeight: 600,
+                appearance: "none",
+                outline: "none",
+              }}
+            >
+              {LANGUAGES.map((lang) => (
+                <option key={lang.id} value={lang.id} style={{ background: "#0a0612" }}>
+                  {lang.name}
+                </option>
+              ))}
+            </select>
+            <ChevronDown
+              size={12}
+              color="#94a3b8"
+              style={{
+                position: "absolute",
+                right: "6px",
+                top: "50%",
+                transform: "translateY(-50%)",
+                pointerEvents: "none",
+              }}
+            />
+          </div>
           {/* Server Status Indicator */}
           {serverStatus !== "ready" && (
             <span
@@ -754,6 +971,7 @@ await __main__()
           <button
             onClick={handleVisualize}
             disabled={isGenerating || serverStatus !== "ready"}
+            title={serverStatus !== "ready" ? "Server is loading..." : ""}
             style={{
               display: "flex",
               alignItems: "center",
@@ -795,15 +1013,32 @@ await __main__()
                 : "Visualize"}
           </button>
 
+          {/* ── π-tracer input field ──────────────────────────────────────── */}
+          {code.includes('input(') || code.includes('scanf') || code.includes('Scanner') ? (
+            <input
+              type="text"
+              value={tracerInput}
+              onChange={(e) => setTracerInput(e.target.value)}
+              placeholder="Inputs (comma or line-separated)"
+              style={{
+                padding: "6px 10px",
+                fontSize: "11px",
+                width: "180px",
+                backgroundColor: "rgba(96,165,250,0.1)",
+                border: "1px solid rgba(96,165,250,0.3)",
+                borderRadius: "6px",
+                color: "#93c5fd",
+                fontFamily: "monospace",
+                outline: "none",
+              }}
+            />
+          ) : null}
+
           {/* ── π-tracer button ──────────────────────────────────────── */}
           <button
             onClick={handleTrace}
-            disabled={isTracing || !pyodideReady || isRunning}
-            title={
-              !pyodideReady
-                ? "Python environment loading…"
-                : "Trace code step-by-step"
-            }
+            disabled={isTracing || isRunning}
+            title="Trace code step-by-step"
             style={{
               display: "flex",
               alignItems: "center",
@@ -816,26 +1051,26 @@ await __main__()
                 : isTracing
                   ? "rgba(52,211,153,0.2)"
                   : "rgba(52,211,153,0.1)",
-              color: !pyodideReady || isRunning ? "#64748b" : "#6ee7b7",
+              color: isRunning ? "#64748b" : "#6ee7b7",
               fontSize: "13px",
               fontWeight: 600,
               cursor:
-                isTracing || !pyodideReady || isRunning
+                isTracing || isRunning
                   ? "not-allowed"
                   : "pointer",
               transition: "all 0.2s",
               fontFamily: "monospace",
-              opacity: !pyodideReady || isRunning ? 0.5 : 1,
+              opacity: isRunning ? 0.5 : 1,
               whiteSpace: "nowrap",
             }}
             onMouseEnter={(e) => {
-              if (pyodideReady && !isRunning) {
+              if (!isRunning && !isTracing) {
                 e.currentTarget.style.backgroundColor = "rgba(52,211,153,0.22)";
                 e.currentTarget.style.borderColor = "rgba(52,211,153,0.55)";
               }
             }}
             onMouseLeave={(e) => {
-              if (pyodideReady && !isRunning) {
+              if (!isRunning && !isTracing) {
                 e.currentTarget.style.backgroundColor = showTracer
                   ? "rgba(52,211,153,0.25)"
                   : "rgba(52,211,153,0.1)";
@@ -846,7 +1081,7 @@ await __main__()
             }}
           >
             <span style={{ fontSize: "14px", lineHeight: 1 }}>⚡</span>
-            {isTracing ? "Tracing…" : !pyodideReady ? "Loading…" : "π-tracer"}
+            {isTracing ? "Tracing…" : "π-tracer"}
           </button>
 
           <button
@@ -955,7 +1190,7 @@ await __main__()
       >
         <Editor
           height="100%"
-          language="python"
+          language={LANGUAGES.find(l => l.id === language)?.monacoLang || "python"}
           value={code}
           onChange={(value) => setCode(value || "")}
           onMount={handleEditorDidMount}
@@ -1080,6 +1315,10 @@ await __main__()
         steps={tracerSteps}
         varMeta={tracerVarMeta}
         code={code}
+        language={language}
+        onInputSubmit={handleTracerInputSubmit}
+        initialOptions={tracerOptions}
+        onRefreshTrace={handleTrace}
       />
 
       {/* --- Output Panel --- */}
@@ -1379,7 +1618,7 @@ await __main__()
                 boxShadow: pyodideReady ? "0 0 4px #22c55e" : "0 0 4px #fbbf24",
               }}
             />
-            <span>{pyodideReady ? "PYTHON READY" : "LOADING PYTHON..."}</span>
+            <span>{pyodideReady ? "PYTHON" : "PY..."}</span>
           </div>
           <span style={{ cursor: "pointer" }}>main*</span>
         </div>
@@ -1388,7 +1627,7 @@ await __main__()
             Ln {cursorPos.line}, Col {cursorPos.col}
           </span>
           <span>UTF-8</span>
-          <span>Python</span>
+          <span>{LANGUAGES.find(l => l.id === language)?.name || "Python"}</span>
         </div>
       </div>
 

@@ -5,6 +5,7 @@ import FramesPanel from "./FramesPanel.jsx";
 import ObjectsPanel from "./ObjectsPanel.jsx";
 import StepNavBar from "./StepNavBar.jsx";
 import ExecutionLog from "./ExecutionLog.jsx";
+import IOConsole from "./IOConsole.jsx";
 
 /**
  * ExecutionVisualizerModal
@@ -35,7 +36,19 @@ export default function ExecutionVisualizerModal({
   steps = [], // post-processed steps from pythonTracer.postProcessSteps
   varMeta = {}, // variable metadata map
   code = "", // original Python source
+  language = "python", // current language
+  onInputSubmit, // callback when user submits input during trace
+  initialOptions = null,
+  onRefreshTrace,
 }) {
+  
+  const languageLabels = {
+    python: "Python execution",
+    c: "C execution",
+    java: "Java execution",
+  };
+  
+  const languageSub = languageLabels[language] || "Code execution";
   // ── core navigation state ──────────────────────────────────────────────────
   const [currentIndex, setCurrentIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -46,20 +59,50 @@ export default function ExecutionVisualizerModal({
   const [bookmarks, setBookmarks] = useState([]);
   const [logOpen, setLogOpen] = useState(true);
 
+  // ── visualization options ──────────────────────────────────────────────────
+  const [options, setOptions] = useState({
+    showPrimitivesAsObjects: false,
+    show2DArrays: true,
+    showExitedFrames: false,
+    nestObjects: false,
+    textLabelsForPointers: false,
+    startStep: 'error', // 'first' | 'error' | 'last'
+  });
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  // Sync with initial options
+  useEffect(() => {
+    if (initialOptions && isOpen) {
+      setOptions(initialOptions);
+    }
+  }, [isOpen, initialOptions]);
+
+  // Handle re-tracing when capturing options change
+  useEffect(() => {
+    if (!isOpen) return;
+    const timer = setTimeout(() => {
+      onRefreshTrace?.(options);
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [options.showPrimitivesAsObjects, options.showExitedFrames]);
+
   const total = steps.length;
   const currentStep = steps[currentIndex] ?? null;
 
   // Reset index whenever a new trace result arrives (steps reference changes).
-  // Uses the "derived state during render" pattern recommended by React instead
-  // of useEffect, avoiding the react-hooks v7 warning about synchronous setState
-  // inside effect bodies.  React will re-render once more with the new state;
-  // the ref comparison prevents an infinite loop.
-  const prevStepsRef = useRef(steps);
-  if (prevStepsRef.current !== steps) {
-    prevStepsRef.current = steps;
-    if (currentIndex !== 0) setCurrentIndex(0);
+  // Now respects the startStep option.
+  useEffect(() => {
+    let startIdx = 0;
+    if (options.startStep === 'last') {
+      startIdx = total - 1;
+    } else if (options.startStep === 'error') {
+      const errIdx = steps.findIndex((s) => s.event === "error");
+      if (errIdx !== -1) startIdx = errIdx;
+    }
+
+    setCurrentIndex(Math.max(0, Math.min(total - 1, startIdx)));
     if (isPlaying) setIsPlaying(false);
-  }
+  }, [steps, options.startStep, total]);
 
   // ── navigation helpers ─────────────────────────────────────────────────────
   const goFirst = useCallback(() => {
@@ -233,8 +276,11 @@ export default function ExecutionVisualizerModal({
           <div style={styles.headerLeft}>
             <span style={styles.headerIcon}>⚡</span>
             <span style={styles.headerTitle}>PI-Tracer</span>
-            <span style={styles.headerSub}>Python execution</span>
+            <span style={styles.headerSub}>{languageSub}</span>
             {hasError && <span style={styles.errorBadge}>⚠ Runtime Error</span>}
+            {currentStep?.event === 'input_requested' && (
+              <span style={styles.inputBadge}>⌨ Waiting for Input</span>
+            )}
             {total >= 800 && (
               <span style={styles.limitBadge}>≥ 800 steps (limit reached)</span>
             )}
@@ -265,6 +311,18 @@ export default function ExecutionVisualizerModal({
             {/* Keyboard hint */}
             <span style={styles.kbHint}>← → Space · Esc closes</span>
 
+            {/* Settings button */}
+            <button
+              onClick={() => setSettingsOpen(!settingsOpen)}
+              style={{
+                ...styles.closeBtn,
+                backgroundColor: settingsOpen ? "rgba(168,85,247,0.25)" : "rgba(168,85,247,0.12)",
+              }}
+              title="Visualization Settings"
+            >
+              ⚙ Settings
+            </button>
+
             {/* Close button */}
             <button
               onClick={onClose}
@@ -276,27 +334,36 @@ export default function ExecutionVisualizerModal({
           </div>
         </div>
 
+        {/* ── Settings Dropdown ────────────────────────────────────────────── */}
+        {settingsOpen && (
+          <SettingsMenu options={options} setOptions={setOptions} onClose={() => setSettingsOpen(false)} />
+        )}
+
         {/* ── Main content area ────────────────────────────────────────────── */}
         <div style={styles.body}>
-          {/* Code panel — left column */}
-          <div style={{ ...styles.column, flex: "0 0 26%", minWidth: 200 }}>
-            <CodePanel
-              code={code}
-              currentStep={currentStep}
-              breakpoints={breakpoints}
-              onToggleBreakpoint={toggleBreakpoint}
-              bookmarks={bookmarks}
-            />
+          {/* Code + Input panel — left column */}
+          <div style={{ ...styles.column, flex: "0 0 28%", minWidth: 240, display: 'flex', flexDirection: 'column' }}>
+            <div style={{ flex: 1, overflow: 'hidden' }}>
+              <CodePanel
+                code={code}
+                currentStep={currentStep}
+                breakpoints={breakpoints}
+                onToggleBreakpoint={toggleBreakpoint}
+                bookmarks={bookmarks}
+              />
+            </div>
+            {/* Input section below code */}
+            <IOConsole currentStep={currentStep} onInputSubmit={onInputSubmit} />
           </div>
 
           {/* Frames panel — centre-left */}
-          <div style={{ ...styles.column, flex: "0 0 26%", minWidth: 190 }}>
-            <FramesPanel currentStep={currentStep} varMeta={varMeta} />
+          <div style={{ ...styles.column, flex: "0 0 24%", minWidth: 180 }}>
+            <FramesPanel currentStep={currentStep} varMeta={varMeta} options={options} />
           </div>
 
           {/* Objects panel — centre-right (grows to fill remaining space) */}
-          <div style={{ ...styles.column, flex: "1 1 0", minWidth: 180 }}>
-            <ObjectsPanel currentStep={currentStep} />
+          <div style={{ ...styles.column, flex: "1 1 0", minWidth: 160 }}>
+            <ObjectsPanel currentStep={currentStep} options={options} />
           </div>
 
           {/* Execution Log — right column, collapsible */}
@@ -351,6 +418,110 @@ export default function ExecutionVisualizerModal({
         )}
       </div>
     </>
+  );
+}
+
+// ── Settings Sub-components ──────────────────────────────────────────────────
+
+function SettingsMenu({ options, setOptions, onClose }) {
+  const toggle = (key) => setOptions((prev) => ({ ...prev, [key]: !prev[key] }));
+  const setStartStep = (val) =>
+    setOptions((prev) => ({ ...prev, startStep: val }));
+
+  return (
+    <div style={styles.settingsMenu}>
+      <div style={styles.settingsHeader}>
+        <span>Visualization Settings</span>
+        <button onClick={onClose} style={styles.settingsClose}>
+          ✕
+        </button>
+      </div>
+      <div style={styles.settingsBody} className="tracer-scroll">
+        <SettingToggle
+          label="Show strings/numbers as objects"
+          active={options.showPrimitivesAsObjects}
+          onToggle={() => toggle("showPrimitivesAsObjects")}
+        />
+        <SettingToggle
+          label="Show array-of-arrays as 2D array"
+          active={options.show2DArrays}
+          onToggle={() => toggle("show2DArrays")}
+        />
+        <SettingToggle
+          label="Show frames of exited functions"
+          active={options.showExitedFrames}
+          onToggle={() => toggle("showExitedFrames")}
+        />
+        <SettingToggle
+          label="Try to nest objects"
+          active={options.nestObjects}
+          onToggle={() => toggle("nestObjects")}
+        />
+        <SettingToggle
+          label="Use text labels for pointers"
+          active={options.textLabelsForPointers}
+          onToggle={() => toggle("textLabelsForPointers")}
+        />
+
+        <div style={styles.settingGroup}>
+          <div style={styles.settingLabel}>Initial step behavior:</div>
+          <div style={styles.radioGroup}>
+            <RadioOption
+              label="First step"
+              active={options.startStep === "first"}
+              onClick={() => setStartStep("first")}
+            />
+            <RadioOption
+              label="First error (default)"
+              active={options.startStep === "error"}
+              onClick={() => setStartStep("error")}
+            />
+            <RadioOption
+              label="Last step"
+              active={options.startStep === "last"}
+              onClick={() => setStartStep("last")}
+            />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SettingToggle({ label, active, onToggle }) {
+  return (
+    <div style={styles.settingItem} onClick={onToggle}>
+      <span style={{ color: active ? "#e9d5ff" : "#94a3b8" }}>{label}</span>
+      <div
+        style={{
+          ...styles.toggle,
+          backgroundColor: active ? "#a855f7" : "#1e1b2e",
+        }}
+      >
+        <div
+          style={{
+            ...styles.toggleThumb,
+            transform: active ? "translateX(14px)" : "translateX(0)",
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
+function RadioOption({ label, active, onClick }) {
+  return (
+    <div style={styles.radioOption} onClick={onClick}>
+      <div
+        style={{
+          ...styles.radioCircle,
+          borderColor: active ? "#a855f7" : "#4c3f6d",
+        }}
+      >
+        {active && <div style={styles.radioInner} />}
+      </div>
+      <span style={{ color: active ? "#e9d5ff" : "#94a3b8" }}>{label}</span>
+    </div>
   );
 }
 
@@ -464,6 +635,16 @@ const styles = {
     borderRadius: "5px",
     padding: "2px 7px",
     animation: "tracerRefPulse 1.5s ease infinite",
+  },
+
+  inputBadge: {
+    fontSize: "10px",
+    fontWeight: 700,
+    color: "#60a5fa",
+    backgroundColor: "rgba(96,165,250,0.18)",
+    border: "1px solid rgba(96,165,250,0.4)",
+    borderRadius: "5px",
+    padding: "2px 7px",
   },
 
   limitBadge: {
@@ -606,5 +787,134 @@ const styles = {
     color: "#64748b",
     textAlign: "center",
     lineHeight: "1.7",
+  },
+
+  // ── settings menu ────────────────────────────────────────────────────────────
+
+  settingsMenu: {
+    position: "absolute",
+    top: "52px",
+    right: "20px",
+    width: "300px",
+    backgroundColor: "#0a0612",
+    border: "1px solid rgba(168,85,247,0.3)",
+    borderRadius: "10px",
+    boxShadow: "0 10px 30px rgba(0,0,0,0.8)",
+    zIndex: 1200,
+    display: "flex",
+    flexDirection: "column",
+    overflow: "hidden",
+    animation: "tracerSlideIn 0.15s ease-out",
+  },
+
+  settingsHeader: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    padding: "12px 16px",
+    borderBottom: "1px solid rgba(255,255,255,0.08)",
+    backgroundColor: "rgba(168,85,247,0.05)",
+    fontSize: "13px",
+    fontWeight: 700,
+    color: "#e9d5ff",
+  },
+
+  settingsClose: {
+    backgroundColor: "transparent",
+    border: "none",
+    color: "#94a3b8",
+    cursor: "pointer",
+    fontSize: "14px",
+    padding: "4px",
+  },
+
+  settingsBody: {
+    padding: "12px",
+    display: "flex",
+    flexDirection: "column",
+    gap: "10px",
+    maxHeight: "400px",
+    overflowY: "auto",
+  },
+
+  settingItem: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    padding: "8px 10px",
+    borderRadius: "6px",
+    cursor: "pointer",
+    transition: "background 0.15s ease",
+    fontSize: "12px",
+    backgroundColor: "rgba(255,255,255,0.02)",
+  },
+
+  toggle: {
+    width: "28px",
+    height: "14px",
+    borderRadius: "7px",
+    position: "relative",
+    transition: "background 0.2s ease",
+    flexShrink: 0,
+  },
+
+  toggleThumb: {
+    width: "10px",
+    height: "10px",
+    borderRadius: "50%",
+    backgroundColor: "#fff",
+    position: "absolute",
+    top: "2px",
+    left: "2px",
+    transition: "transform 0.2s ease",
+  },
+
+  settingGroup: {
+    marginTop: "6px",
+    padding: "10px",
+    backgroundColor: "rgba(168,85,247,0.03)",
+    borderRadius: "8px",
+    border: "1px solid rgba(168,85,247,0.1)",
+  },
+
+  settingLabel: {
+    fontSize: "11px",
+    fontWeight: 600,
+    color: "#94a3b8",
+    marginBottom: "10px",
+    textTransform: "uppercase",
+    letterSpacing: "0.03em",
+  },
+
+  radioGroup: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "8px",
+  },
+
+  radioOption: {
+    display: "flex",
+    alignItems: "center",
+    gap: "10px",
+    cursor: "pointer",
+    fontSize: "12px",
+  },
+
+  radioCircle: {
+    width: "14px",
+    height: "14px",
+    borderRadius: "50%",
+    border: "1.5px solid",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+
+  radioInner: {
+    width: "6px",
+    height: "6px",
+    borderRadius: "50%",
+    backgroundColor: "#a855f7",
   },
 };
